@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Why Slow?
+Comment=See what is making the computer slow: processor, memory or disk, and which app
+Exec=why-slow
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;
+Keywords=slow;memory;ram;disk;cpu;processor;task;process;usage;
+StartupWMClass=why-slow

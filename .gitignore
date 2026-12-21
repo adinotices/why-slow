@@ -1,0 +1,3 @@
+__pycache__/
+# Machine-specific causes; installed to /etc/why-slow/causes.json, never published.
+causes.local.json
