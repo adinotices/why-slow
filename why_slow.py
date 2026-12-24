@@ -20,7 +20,12 @@ import threading
 import time
 from collections import defaultdict, deque
 
+APP_NAME = "Why Slow?"
+VERSION = "2.0"
+WEBSITE = "https://github.com/adinotices/why-slow"
+
 REFRESH_SECONDS = 3
+STALE_SECONDS = 15    # say so when readings are older than this
 HISTORY_SECONDS = 300
 
 # Pressure = share of the last 10 s in which some program had to wait (%).
@@ -979,7 +984,7 @@ class EpisodeLog:
 def human(n):
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if n < 1024 or unit == "TB":
-            if unit in ("B", "KB"):
+            if unit in ("B", "KB") or (unit == "MB" and n >= 10):
                 return f"{n:.0f} {unit}"
             return f"{n:.1f} {unit}"
         n /= 1024
@@ -1057,149 +1062,168 @@ def cell_mem(a):
 
 # ------------------------------------------------------------ GUI
 
+def gauge_position(value):
+    """Where the needle points, 0..1. The green, amber and red thirds of the
+    dial match BUSY_AT and SLOW_AT, so the needle's colour zone always agrees
+    with the words next to it."""
+    stops = (0.0, BUSY_AT, SLOW_AT, BAR_FULL_AT)
+    v = min(max(value, 0.0), BAR_FULL_AT)
+    for i in range(3):
+        if v < stops[i + 1]:
+            return (i + (v - stops[i]) / (stops[i + 1] - stops[i])) / 3
+    return 1.0
+
+
 def run_gui():
-    import gi
+    import math
 
-    gi.require_version("Gtk", "3.0")
-    gi.require_version("Gdk", "3.0")
-    from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+    try:
+        import cairo
+        import gi
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
+        gi.require_foreign("cairo")
+    except (ImportError, ValueError) as e:
+        sys.exit(f"why-slow: the window needs GTK 4 and libadwaita ({e}).\n"
+                 "On Debian, Ubuntu or Pop!_OS: "
+                 "sudo apt install python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1\n"
+                 "Until then, 'why-slow --text' works without them.")
 
-    GLib.set_prgname("why-slow")  # Wayland app_id = desktop file name
+    # No application id: then the Wayland app_id is the program name, which
+    # matches why-slow.desktop (and existing pins in the dock).
+    GLib.set_prgname("why-slow")
+    GLib.set_application_name(APP_NAME)
 
-    # Only @theme_* colours are used: they exist in every GTK3 theme, so the
-    # window looks right in both accounts, light or dark.
-    css = Gtk.CssProvider()
-    css.load_from_data(b"""
-    @define-color ws_ok #2ec27e;
-    @define-color ws_busy #e5a50a;
-    @define-color ws_slow #e5484d;
-    .ws-card {
-        background-color: alpha(@theme_fg_color, 0.045);
-        border: 1px solid alpha(@theme_fg_color, 0.07);
-        border-radius: 16px;
-        padding: 16px 18px;
-    }
-    .ws-hero { border-radius: 20px; padding: 22px 24px; }
-    .ws-hero.ok   { background-color: alpha(@ws_ok, 0.13);   border-color: alpha(@ws_ok, 0.35); }
-    .ws-hero.busy { background-color: alpha(@ws_busy, 0.14); border-color: alpha(@ws_busy, 0.40); }
-    .ws-hero.slow { background-color: alpha(@ws_slow, 0.14); border-color: alpha(@ws_slow, 0.45); }
-    .ws-badge { border-radius: 999px; min-width: 60px; min-height: 60px; }
-    .ws-badge.ok   { background-color: @ws_ok;   color: #ffffff; }
-    .ws-badge.busy { background-color: @ws_busy; color: #1a1a1a; }
-    .ws-badge.slow { background-color: @ws_slow; color: #ffffff; }
-    .ws-eyebrow { font-size: 8.5pt; font-weight: 800; letter-spacing: 1.5px; }
-    .ws-eyebrow.ok { color: mix(@ws_ok, @theme_fg_color, 0.35); }
-    .ws-eyebrow.busy { color: mix(@ws_busy, @theme_fg_color, 0.35); }
-    .ws-eyebrow.slow { color: mix(@ws_slow, @theme_fg_color, 0.35); }
-    .ws-hero-title { font-size: 21pt; font-weight: 800; }
-    .ws-hero-sub { font-size: 12pt; }
-    .ws-tip { font-size: 10.5pt; opacity: 0.72; }
-    .ws-card-title { font-weight: 700; font-size: 10.5pt; opacity: 0.85; }
-    .ws-big { font-size: 20pt; font-weight: 800; font-feature-settings: "tnum"; }
-    .ws-unit { font-size: 10pt; opacity: 0.6; }
-    .ws-pill { border-radius: 999px; padding: 2px 10px; font-size: 8.5pt; font-weight: 800; }
-    .ws-pill.ok   { background-color: alpha(@ws_ok, 0.18);   color: mix(@ws_ok, @theme_fg_color, 0.35); }
-    .ws-pill.busy { background-color: alpha(@ws_busy, 0.20); color: mix(@ws_busy, @theme_fg_color, 0.35); }
-    .ws-pill.slow { background-color: alpha(@ws_slow, 0.20); color: mix(@ws_slow, @theme_fg_color, 0.35); }
-    .ws-pill.unknown { background-color: alpha(@theme_fg_color, 0.10); }
-    .ws-dim { font-size: 9.5pt; opacity: 0.65; }
-    .ws-section { font-size: 12.5pt; font-weight: 800; }
-    .ws-row { padding: 9px 10px; border-radius: 12px; }
-    .ws-row.culprit { background-color: alpha(@theme_selected_bg_color, 0.16); }
-    .ws-name { font-weight: 600; }
-    .ws-value { font-weight: 700; font-feature-settings: "tnum"; }
-    levelbar.ws-share trough {
-        min-height: 5px; padding: 0; border: none; border-radius: 5px;
-        background-color: alpha(@theme_fg_color, 0.08);
-    }
-    levelbar.ws-share block.filled {
-        min-height: 5px; border: none; border-radius: 5px;
-        background-color: @theme_selected_bg_color;
-    }
-    levelbar.ws-share block.empty { background: none; border: none; }
-    .ws-seg button { padding: 4px 14px; font-weight: 600; }
-    .ws-dot { border-radius: 999px; min-width: 8px; min-height: 8px; }
-    .ws-dot.ok   { background-color: @ws_ok; }
-    .ws-dot.busy { background-color: @ws_busy; }
-    .ws-dot.slow { background-color: @ws_slow; }
-    """)
-    Gtk.StyleContext.add_provider_for_screen(
-        Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    CSS = """
+    .ws-hero { border-radius: 20px; padding: 22px 26px; }
+    .ws-hero.ok   { background-image: linear-gradient(135deg, alpha(@success_color, 0.22), alpha(@success_color, 0.06)); }
+    .ws-hero.busy { background-image: linear-gradient(135deg, alpha(@warning_color, 0.26), alpha(@warning_color, 0.07)); }
+    .ws-hero.slow { background-image: linear-gradient(135deg, alpha(@error_color, 0.26), alpha(@error_color, 0.07)); }
+    .ws-hero-title { font-size: 1.8em; font-weight: 800; }
+    .ws-hero-sub { font-size: 1.12em; }
+    .ws-pill { border-radius: 999px; padding: 2px 10px; font-size: 0.82em; font-weight: 700; }
+    .ws-pill.ok   { background-color: alpha(@success_color, 0.16); }
+    .ws-pill.busy { background-color: alpha(@warning_color, 0.20); }
+    .ws-pill.slow { background-color: alpha(@error_color, 0.18); }
+    .ws-pill.unknown { background-color: alpha(currentColor, 0.10); }
+    .ws-pill.cause { background-color: @accent_bg_color; color: @accent_fg_color; }
+    .ws-res { padding: 16px; border-radius: 16px; font-weight: normal; }
+    .ws-res.chosen { box-shadow: inset 0 0 0 2px @accent_bg_color; }
+    .ws-big { font-size: 1.9em; font-weight: 800; }
+    .ws-spark.ok { color: @success_color; }
+    .ws-spark.busy { color: @warning_color; }
+    .ws-spark.slow { color: @error_color; }
+    .ws-app { padding: 10px 14px; }
+    .ws-cause-row { background-color: alpha(@accent_bg_color, 0.12); }
+    .ws-chip { border-radius: 10px; background-color: alpha(currentColor, 0.08); }
+    .ws-share trough, .ws-share progress { min-height: 5px; border-radius: 5px; }
+    .ws-share trough { min-width: 60px; }
+    .ws-dot { border-radius: 999px; min-width: 10px; min-height: 10px; }
+    .ws-dot.ok   { background-color: @success_color; }
+    .ws-dot.busy { background-color: @warning_color; }
+    .ws-dot.slow { background-color: @error_color; }
+    """
 
-    RGB = {"ok": (0.18, 0.76, 0.49), "busy": (0.90, 0.65, 0.04),
-           "slow": (0.90, 0.28, 0.30), "unknown": (0.6, 0.6, 0.6)}
-    PILL_WORD = {"ok": "FINE", "busy": "BUSY", "slow": "SLOW", "unknown": "—"}
-    RES_ICON = {"cpu": "computer-symbolic", "memory": "media-flash-symbolic",
+    ZONES = ((0.18, 0.76, 0.49), (0.96, 0.72, 0.15), (0.92, 0.33, 0.32))
+    LEVELS = ("ok", "busy", "slow", "unknown")
+    PILL_WORD = {"ok": "Fine", "busy": "Busy", "slow": "Slow", "unknown": "Unknown"}
+    RES_ICON = {"cpu": "why-slow-cpu-symbolic", "memory": "why-slow-memory-symbolic",
                 "io": "drive-harddisk-symbolic"}
-    HERO_ICON = {"ok": "emblem-ok-symbolic", "busy": "dialog-warning-symbolic",
-                 "slow": "dialog-warning-symbolic"}
     HIST_LEN = HISTORY_SECONDS // REFRESH_SECONDS
-    ROWS_SHORT = 10
+    ROWS_SHORT = 6
     ROWS_MAX = 60
-    theme = Gtk.IconTheme.get_default()
+    VERTICAL = Gtk.Orientation.VERTICAL
+    CENTER = Gtk.Align.CENTER
 
     def set_level_class(widget, lv):
-        ctx = widget.get_style_context()
-        for c in ("ok", "busy", "slow", "unknown"):
-            ctx.remove_class(c)
-        ctx.add_class(lv)
+        for c in LEVELS:
+            if c != lv:
+                widget.remove_css_class(c)
+        widget.add_css_class(lv)
 
-    def label(text="", cls=(), xalign=0.0, wrap=False, ellipsize=False):
-        lb = Gtk.Label(label=text, xalign=xalign)
-        for c in cls:
-            lb.get_style_context().add_class(c)
+    def label(text="", cls=(), xalign=0.0, wrap=False, ellipsize=False, **props):
+        lb = Gtk.Label(label=text, xalign=xalign, css_classes=list(cls), **props)
         if wrap:
-            lb.set_line_wrap(True)
-            lb.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            lb.set_wrap(True)
+            lb.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         if ellipsize:
             lb.set_ellipsize(Pango.EllipsizeMode.END)
         return lb
 
-    _icon_cache = {}
+    class Gauge(Gtk.DrawingArea):
+        """The dial from the app's icon: green, amber and red thirds."""
 
-    def gicon_for(name):
-        if name in _icon_cache:
-            return _icon_cache[name]
-        icon = None
-        if name.startswith("/"):
-            if os.access(name, os.R_OK):
-                icon = Gio.FileIcon.new(Gio.File.new_for_path(name))
-        elif theme.has_icon(name):
-            icon = Gio.ThemedIcon.new(name)
-        if icon is None:
-            icon = Gio.ThemedIcon.new("application-x-executable-symbolic")
-        _icon_cache[name] = icon
-        return icon
+        START, SWEEP = math.radians(150), math.radians(240)
+
+        def __init__(self):
+            super().__init__(content_width=112, content_height=100, valign=CENTER,
+                             accessible_role=Gtk.AccessibleRole.PRESENTATION)
+            self.pos = 0.0
+            self.goal = 0.0
+            self.set_draw_func(self._draw)
+            self.anim = Adw.TimedAnimation.new(
+                self, 0, 0, 700, Adw.CallbackAnimationTarget.new(self._move))
+
+        def _move(self, pos):
+            self.pos = pos
+            self.queue_draw()
+
+        def point_to(self, value):
+            goal = gauge_position(value)
+            if abs(goal - self.goal) < 0.002:
+                return
+            self.goal = goal
+            self.anim.pause()
+            self.anim.set_value_from(self.pos)
+            self.anim.set_value_to(goal)
+            self.anim.play()
+
+        def _draw(self, _area, cr, w, h):
+            fg = self.get_color()
+            r = min(w / 2, h / 1.55) - 8
+            cx, cy = w / 2, r + 8
+            zone = min(2, int(self.pos * 3 + 1e-9))
+            gap = math.radians(9)
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.set_line_width(12)
+            third = self.SWEEP / 3
+            for i, rgb in enumerate(ZONES):
+                a = self.START + i * third + gap
+                cr.set_source_rgba(*rgb, 1.0 if i == zone else 0.38)
+                cr.arc(cx, cy, r, a, a + third - 2 * gap)
+                cr.stroke()
+            ang = self.START + self.pos * self.SWEEP
+            cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.9)
+            cr.set_line_width(6)
+            cr.move_to(cx, cy)
+            cr.line_to(cx + math.cos(ang) * (r - 16), cy + math.sin(ang) * (r - 16))
+            cr.stroke()
+            cr.arc(cx, cy, 8, 0, 2 * math.pi)
+            cr.fill()
 
     class Sparkline(Gtk.DrawingArea):
         """Smooth area chart of how much programs waited, last 5 minutes."""
 
         def __init__(self):
-            super().__init__()
+            super().__init__(content_height=44, hexpand=True, css_classes=["ws-spark"],
+                             accessible_role=Gtk.AccessibleRole.PRESENTATION)
             self.values = deque(maxlen=HIST_LEN)
-            self.set_size_request(-1, 44)
-            self.set_hexpand(True)
-            self.set_tooltip_text(
-                "How much programs had to wait, over the last 5 minutes "
-                "(since this window opened). The dashed line is where it "
-                "starts to feel slow.")
-            self.connect("draw", self._draw)
+            self.set_draw_func(self._draw)
 
         def push(self, v):
             self.values.append(v)
+            set_level_class(self, level(v))
             self.queue_draw()
 
-        def _draw(self, widget, cr):
-            import cairo
-            w = widget.get_allocated_width()
-            h = widget.get_allocated_height()
-            fg = widget.get_style_context().get_color(Gtk.StateFlags.NORMAL)
+        def _draw(self, _area, cr, w, h):
+            fg = self.get_parent().get_color()
 
             def y(v):
                 return h - 2 - min(v, BAR_FULL_AT) / BAR_FULL_AT * (h - 6)
 
             # "feels slow" line
-            cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.18)
+            cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.22)
             cr.set_line_width(1)
             cr.set_dash([3, 3])
             cr.move_to(0, y(SLOW_AT))
@@ -1208,14 +1232,13 @@ def run_gui():
             cr.set_dash([])
             vals = list(self.values)
             if len(vals) < 2:
-                cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.15)
                 cr.move_to(0, h - 2)
                 cr.line_to(w, h - 2)
                 cr.stroke()
-                return False
+                return
             step = w / (HIST_LEN - 1)
             pts = [(w - step * (len(vals) - 1 - i), y(v)) for i, v in enumerate(vals)]
-            r, g, b = RGB[level(vals[-1])]
+            c = self.get_color()
 
             def path():
                 cr.move_to(*pts[0])
@@ -1228,105 +1251,109 @@ def run_gui():
             cr.line_to(pts[0][0], h)
             cr.close_path()
             grad = cairo.LinearGradient(0, 0, 0, h)
-            grad.add_color_stop_rgba(0, r, g, b, 0.45)
-            grad.add_color_stop_rgba(1, r, g, b, 0.03)
+            grad.add_color_stop_rgba(0, c.red, c.green, c.blue, 0.45)
+            grad.add_color_stop_rgba(1, c.red, c.green, c.blue, 0.04)
             cr.set_source(grad)
             cr.fill()
             path()
-            cr.set_source_rgba(r, g, b, 0.95)
+            cr.set_source_rgba(c.red, c.green, c.blue, 1)
             cr.set_line_width(2)
             cr.stroke()
-            return False
 
-    class ResourceCard(Gtk.Box):
+    class ResourceCard(Gtk.Button):
+        """Click it to see which apps use this resource."""
+
         def __init__(self, res):
-            super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            self.get_style_context().add_class("ws-card")
+            super().__init__(css_classes=["card", "activatable", "ws-res"])
+            box = Gtk.Box(orientation=VERTICAL, spacing=6)
+            self.set_child(box)
             top = Gtk.Box(spacing=8)
-            img = Gtk.Image.new_from_icon_name(RES_ICON[res], Gtk.IconSize.MENU)
-            img.set_opacity(0.8)
-            top.pack_start(img, False, False, 0)
-            top.pack_start(label(RES_LABEL[res], ("ws-card-title",)), False, False, 0)
-            self.pill = label("", ("ws-pill",))
-            self.pill.set_valign(Gtk.Align.CENTER)
-            top.pack_end(self.pill, False, False, 0)
-            self.pack_start(top, False, False, 0)
-
+            top.append(Gtk.Image(icon_name=RES_ICON[res]))
+            top.append(label(RES_LABEL[res], ("heading",), hexpand=True, ellipsize=True))
+            self.pill = label("", ("ws-pill",), valign=CENTER)
+            top.append(self.pill)
+            box.append(top)
             big = Gtk.Box(spacing=6)
-            self.big = label("–", ("ws-big",))
-            self.unit = label("", ("ws-unit",), ellipsize=True)
-            self.unit.set_valign(Gtk.Align.END)
-            self.unit.set_margin_bottom(5)
-            big.pack_start(self.big, False, False, 0)
-            big.pack_start(self.unit, True, True, 0)
-            self.pack_start(big, False, False, 0)
-
+            self.big = label("–", ("ws-big", "numeric"))
+            self.unit = label("", ("dim-label",), ellipsize=True,
+                              valign=Gtk.Align.BASELINE_FILL)
+            self.big.set_valign(Gtk.Align.BASELINE_FILL)
+            big.append(self.big)
+            big.append(self.unit)
+            box.append(big)
             self.spark = Sparkline()
-            self.pack_start(self.spark, False, False, 2)
-            self.wait = label("", ("ws-dim",), ellipsize=True)
-            self.extra = label("", ("ws-dim",), ellipsize=True)
-            self.pack_start(self.wait, False, False, 0)
-            self.pack_start(self.extra, False, False, 0)
+            box.append(self.spark)
+            self.wait = label("", ("caption",), ellipsize=True)
+            box.append(self.wait)
+            self.extra = label("", ("dim-label", "caption"), ellipsize=True)
+            box.append(self.extra)
 
-        def update(self, lv, big, unit, wait, extra, v):
+        def update(self, lv, big, unit, extra, tip, v):
             self.pill.set_text(PILL_WORD[lv])
             set_level_class(self.pill, lv)
             self.big.set_text(big)
             self.unit.set_text(unit)
-            self.wait.set_text(wait)
+            self.wait.set_text("Waiting not reported" if v is None
+                               else f"Waiting {v:.0f}% of the time")
             self.extra.set_text(extra)
-            self.extra.set_tooltip_text(extra)
+            self.set_tooltip_text(tip)
             if v is not None:
                 self.spark.push(v)
 
-    class AppRow(Gtk.Box):
-        def __init__(self):
-            super().__init__(spacing=12)
-            self.get_style_context().add_class("ws-row")
-            self.icon = Gtk.Image()
-            self.icon.set_pixel_size(30)
-            self.pack_start(self.icon, False, False, 0)
-            mid = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-            mid.set_valign(Gtk.Align.CENTER)
-            self.name = label("", ("ws-name",), ellipsize=True)
-            self.sub = label("", ("ws-dim",), ellipsize=True)
-            mid.pack_start(self.name, False, False, 0)
-            mid.pack_start(self.sub, False, False, 0)
-            self.pack_start(mid, True, True, 0)
-            right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
-            right.set_valign(Gtk.Align.CENTER)
-            right.set_size_request(130, -1)
-            self.value = label("", ("ws-value",), xalign=1.0)
-            self.share = Gtk.LevelBar()
-            self.share.get_style_context().add_class("ws-share")
-            for off in (Gtk.LEVEL_BAR_OFFSET_LOW, Gtk.LEVEL_BAR_OFFSET_HIGH,
-                        Gtk.LEVEL_BAR_OFFSET_FULL):
-                self.share.remove_offset_value(off)
-            right.pack_start(self.value, False, False, 0)
-            right.pack_start(self.share, False, False, 0)
-            self.pack_start(right, False, False, 0)
+    class AppRow(Gtk.ListBoxRow):
+        def __init__(self, gicon_for):
+            super().__init__(activatable=False)
+            self.gicon_for = gicon_for
+            box = Gtk.Box(spacing=14, css_classes=["ws-app"])
+            self.set_child(box)
+            self.icon = Gtk.Image(valign=CENTER, width_request=36, height_request=36)
+            box.append(self.icon)
+            mid = Gtk.Box(orientation=VERTICAL, spacing=2, valign=CENTER, hexpand=True)
+            self.name = label("", ("heading",), ellipsize=True)
+            self.badge = label("Likely cause", ("ws-pill", "cause"), valign=CENTER,
+                               visible=False)
+            self.sub = label("", ("dim-label", "caption"), ellipsize=True)
+            line = Gtk.Box(spacing=8)   # under the name, so the name keeps its room
+            line.append(self.badge)
+            line.append(self.sub)
+            mid.append(self.name)
+            mid.append(line)
+            box.append(mid)
+            right = Gtk.Box(orientation=VERTICAL, spacing=6, valign=CENTER,
+                            width_request=104)
+            self.value = label("", ("heading", "numeric"), xalign=1.0)
+            self.share = Gtk.ProgressBar(
+                css_classes=["ws-share"],
+                accessible_role=Gtk.AccessibleRole.PRESENTATION)
+            right.append(self.value)
+            right.append(self.share)
+            box.append(right)
             self._icon = None
 
         def update(self, a, key, top, is_culprit):
             icon = icon_for_app(a)
             if icon != self._icon:
-                self.icon.set_from_gicon(gicon_for(icon), Gtk.IconSize.DND)
-                self.icon.set_pixel_size(30)
+                gicon, symbolic = self.gicon_for(icon)
+                self.icon.set_from_gicon(gicon)
+                self.icon.set_pixel_size(20 if symbolic else 36)
+                (self.icon.add_css_class if symbolic
+                 else self.icon.remove_css_class)("ws-chip")
                 self._icon = icon
             self.name.set_text(a["name"])
             self.name.set_tooltip_text(a["name"])
-            ctx = self.get_style_context()
-            (ctx.add_class if is_culprit else ctx.remove_class)("culprit")
+            self.badge.set_visible(is_culprit)
+            (self.add_css_class if is_culprit
+             else self.remove_css_class)("ws-cause-row")
 
             cpu, disk, mem = cell_cpu(a), cell_disk(a), cell_mem(a)
             main = {"cpu": cpu, "disk": disk, "mem": mem}[key]
             if key == "disk" and main == "·":
-                main = "can't see"
+                main = "Can't see"
             elif key == "disk" and main == "waiting":
-                main = "waiting for disk"
+                main = "Waiting"
             self.value.set_text(main or "–")
             v = a[key] or 0
-            self.share.set_value(min(1.0, v / top) if top > 0 else 0)
+            self.share.set_fraction(min(1.0, v / top) if top > 0 else 0)
 
             bits = []
             if key != "cpu" and cpu:
@@ -1342,181 +1369,217 @@ def run_gui():
             elif a["name"] == UNSEEN_CPU:
                 bits = ["Programs too short-lived to show up on their own"]
             self.sub.set_text("  ·  ".join(bits))
+            self.sub.set_visible(bool(bits))
 
-    class Window(Gtk.Window):
-        def __init__(self):
-            super().__init__(title="Why Slow?")
-            self.set_default_size(760, 760)
-            self.set_icon_name("utilities-system-monitor")
+    class Window(Adw.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title=APP_NAME, icon_name="why-slow",
+                             default_width=780, default_height=820,
+                             width_request=360, height_request=320)
             self._busy = False
             self._last = None
+            self._last_time = time.monotonic()
+            self._help = None
+            self._syncing = False
+            self._earlier_sig = None
+            self._earlier_items = []
+            self._icons = {}
             self.sampler = Sampler()
             self.user_sort = None
             self.show_all_rows = False
             self.episodes = EpisodeLog()
             self.recent = deque(maxlen=max(1, 15 // REFRESH_SECONDS))
+            self.icon_theme = Gtk.IconTheme.get_for_display(self.get_display())
 
-            header = Gtk.HeaderBar(title="Why Slow?", show_close_button=True)
-            header.set_subtitle("Checking…")
-            self.header = header
-            help_btn = Gtk.MenuButton()
-            help_btn.set_image(Gtk.Image.new_from_icon_name(
-                "help-about-symbolic", Gtk.IconSize.BUTTON))
-            help_btn.set_tooltip_text("What do these mean?")
-            pop = Gtk.Popover()
-            help_text = label("", wrap=True)
-            help_text.set_max_width_chars(48)
-            help_text.set_markup(
-                "<b>How to read this</b>\n\n"
-                "A computer feels slow when programs have to <b>wait</b>: for the "
-                "processor, for memory, or for the disk. The three cards show how "
-                "much waiting is happening right now.\n\n"
-                "<span foreground='#2ec27e'>●</span> <b>Fine</b>: under 5 % of the time\n"
-                "<span foreground='#e5a50a'>●</span> <b>Busy</b>: you may notice small delays\n"
-                "<span foreground='#e5484d'>●</span> <b>Slow</b>: over 20 %, clearly noticeable\n\n"
-                "The list below shows which apps use the most of whatever is "
-                "busiest. The highlighted row is the most likely cause.\n\n"
-                "<small>Disk use of programs run by the system or other accounts "
-                "is hidden from this account; it is shown together as one row. "
-                "Memory marked * is an estimate. Waiting can lag up to 20 s "
-                "behind.</small>")
-            help_text.set_margin_top(14)
-            help_text.set_margin_bottom(14)
-            help_text.set_margin_start(16)
-            help_text.set_margin_end(16)
-            help_text.show()
-            pop.add(help_text)
-            help_btn.set_popover(pop)
-            header.pack_end(help_btn)
-            self.set_titlebar(header)
+            for name, handler in (("help", self._show_help), ("about", self._show_about)):
+                action = Gio.SimpleAction.new(name, None)
+                action.connect("activate", handler)
+                self.add_action(action)
 
-            scroll = self.scroll = Gtk.ScrolledWindow()
-            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-            self.add(scroll)
-            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-            page.set_margin_top(18)
-            page.set_margin_bottom(22)
-            page.set_margin_start(20)
-            page.set_margin_end(20)
-            scroll.add(page)
+            menu = Gio.Menu()
+            menu.append("How to Read This", "win.help")
+            menu.append("About Why Slow?", "win.about")
+            self.window_title = Adw.WindowTitle(title=APP_NAME)
+            header = Adw.HeaderBar(title_widget=self.window_title)
+            header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", primary=True,
+                                           menu_model=menu, tooltip_text="Main menu"))
 
-            # --- status card
-            hero = self.hero = Gtk.Box(spacing=20)
-            hero.get_style_context().add_class("ws-card")
-            hero.get_style_context().add_class("ws-hero")
-            badge = self.badge = Gtk.Box()
-            badge.get_style_context().add_class("ws-badge")
-            badge.set_valign(Gtk.Align.CENTER)
-            badge.set_halign(Gtk.Align.START)
-            badge.set_size_request(60, 60)
-            self.badge_icon = Gtk.Image()
-            self.badge_icon.set_pixel_size(30)
-            self.badge_icon.set_halign(Gtk.Align.CENTER)
-            self.badge_icon.set_valign(Gtk.Align.CENTER)
-            badge.set_center_widget(self.badge_icon)
-            hero.pack_start(badge, False, False, 0)
-            words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-            words.set_valign(Gtk.Align.CENTER)
-            self.eyebrow = label("", ("ws-eyebrow",))
-            self.title = label("Checking…", ("ws-hero-title",), wrap=True)
-            self.subtitle = label("", ("ws-hero-sub",), wrap=True)
-            self.tip = label("", ("ws-tip",), wrap=True)
-            for w_ in (self.eyebrow, self.title, self.subtitle, self.tip):
-                words.pack_start(w_, False, False, 0)
-            hero.pack_start(words, True, True, 0)
-            page.pack_start(hero, False, False, 0)
-
-            # --- three resource cards
+            page = Gtk.Box(orientation=VERTICAL, spacing=18, margin_top=12,
+                           margin_bottom=28, margin_start=16, margin_end=16)
+            self.page = page
+            page.append(self._build_hero())
             cards = Gtk.Box(spacing=12, homogeneous=True)
             self.cards = {}
             for res in RESOURCES:
-                c = ResourceCard(res)
-                self.cards[res] = c
-                cards.pack_start(c, True, True, 0)
-            page.pack_start(cards, False, False, 0)
+                c = self.cards[res] = ResourceCard(res)
+                c.connect("clicked", self._on_card, SORT_KEY[res])
+                cards.append(c)
+            page.append(cards)
+            self.earlier = Adw.ExpanderRow(title="Earlier slowdowns")
+            self.earlier.add_prefix(Gtk.Image(icon_name="document-open-recent-symbolic"))
+            self.earlier_list = Gtk.ListBox(css_classes=["boxed-list"], visible=False,
+                                            selection_mode=Gtk.SelectionMode.NONE)
+            self.earlier_list.append(self.earlier)
+            page.append(self.earlier_list)
+            page.append(self._build_apps())
 
-            # --- earlier slowdowns
-            self.earlier_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            self.earlier_card.get_style_context().add_class("ws-card")
-            self.earlier_card.pack_start(
-                label("Earlier slowdowns", ("ws-section",)), False, False, 0)
-            self.earlier_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            self.earlier_card.pack_start(self.earlier_rows, False, False, 0)
-            self.earlier_card.pack_start(
-                label("Since this window was opened.", ("ws-dim",)), False, False, 0)
-            self.earlier_card.set_no_show_all(True)
-            page.pack_start(self.earlier_card, False, False, 0)
+            scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+            scroll.set_child(Adw.Clamp(maximum_size=860, tightening_threshold=860,
+                                       child=page))
+            view = Adw.ToolbarView(content=scroll)
+            view.add_top_bar(header)
+            self.set_content(view)
 
-            # --- apps
-            apps = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            apps.get_style_context().add_class("ws-card")
-            head = Gtk.Box(spacing=12)
-            self.apps_title = label("What's using your computer", ("ws-section",),
-                                    ellipsize=True)
-            head.pack_start(self.apps_title, True, True, 0)
-            seg = Gtk.Box()
-            seg.get_style_context().add_class("linked")
-            seg.get_style_context().add_class("ws-seg")
-            self.seg = {}
-            group = None
-            for key, text in (("auto", "Auto"), ("cpu", "Processor"),
-                              ("disk", "Disk"), ("mem", "Memory")):
-                b = Gtk.RadioButton.new_with_label_from_widget(group, text)
-                b.set_mode(False)
-                group = group or b
-                b.connect("toggled", self._on_seg, key)
-                seg.pack_start(b, False, False, 0)
-                self.seg[key] = b
-            self.seg["auto"].set_tooltip_text(
-                "Sort by whatever is busiest right now")
-            self._syncing = False
-            head.pack_end(seg, False, False, 0)
-            apps.pack_start(head, False, False, 0)
-            self.follow = label("", ("ws-dim",))
-            apps.pack_start(self.follow, False, False, 0)
-
-            self.rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            self.rows = []
-            for _ in range(ROWS_MAX):
-                r = AppRow()
-                r.show_all()            # children visible; the row itself
-                r.set_no_show_all(True)  # is shown/hidden by _fill_list
-                r.hide()
-                self.rows.append(r)
-                self.rows_box.pack_start(r, False, False, 0)
-            apps.pack_start(self.rows_box, False, False, 0)
-            self.empty = label("", ("ws-dim",), xalign=0.5)
-            self.empty.set_margin_top(10)
-            self.empty.set_margin_bottom(10)
-            self.empty.set_no_show_all(True)
-            apps.pack_start(self.empty, False, False, 0)
-            self.more = Gtk.Button(label="Show all")
-            self.more.set_relief(Gtk.ReliefStyle.NONE)
-            self.more.set_halign(Gtk.Align.CENTER)
-            self.more.connect("clicked", self._on_more)
-            apps.pack_start(self.more, False, False, 0)
-            page.pack_start(apps, False, False, 0)
+            narrow = Adw.Breakpoint.new(
+                Adw.BreakpointCondition.parse("max-width: 640sp"))
+            for box in (cards, self.apps_head):
+                narrow.add_setter(box, "orientation",
+                                  GObject.Value(Gtk.Orientation, VERTICAL))
+            self.add_breakpoint(narrow)
 
             self.refresh()
             # Rates need two readings; take the second one soon.
             GLib.timeout_add(1000, lambda: self.refresh() and False)
             GLib.timeout_add_seconds(REFRESH_SECONDS, self.refresh)
 
+        # ---- building
+        def _build_hero(self):
+            hero = self.hero = Gtk.Box(spacing=26, css_classes=["card", "ws-hero"])
+            self.gauge = Gauge()
+            hero.append(self.gauge)
+            words = Gtk.Box(orientation=VERTICAL, spacing=6, valign=CENTER, hexpand=True)
+            self.title = label("Checking…", ("ws-hero-title",), wrap=True)
+            self.subtitle = label("Taking a first look at your computer.",
+                                  ("ws-hero-sub",), wrap=True)
+            self.tip = label("", ("dim-label",), wrap=True, visible=False)
+            for w_ in (self.title, self.subtitle, self.tip):
+                words.append(w_)
+            hero.append(words)
+            return hero
+
+        def _build_apps(self):
+            apps = Gtk.Box(orientation=VERTICAL, spacing=12)
+            head = self.apps_head = Gtk.Box(spacing=12)
+            words = Gtk.Box(orientation=VERTICAL, spacing=2, hexpand=True, valign=CENTER)
+            self.apps_title = label("What's using your computer", ("title-4",),
+                                    ellipsize=True)
+            self.follow = label("", ("dim-label", "caption"), wrap=True)
+            words.append(self.apps_title)
+            words.append(self.follow)
+            head.append(words)
+            seg = Gtk.Box(css_classes=["linked"], valign=CENTER, halign=Gtk.Align.START)
+            self.seg = {}
+            for key, text in (("auto", "Auto"), ("cpu", "Processor"),
+                              ("mem", "Memory"), ("disk", "Disk")):
+                b = Gtk.ToggleButton(label=text, group=self.seg.get("auto"))
+                b.connect("toggled", self._on_seg, key)
+                seg.append(b)
+                self.seg[key] = b
+            self.seg["auto"].set_tooltip_text("Follow whatever is busiest right now")
+            head.append(seg)
+            apps.append(head)
+            self.rows = []
+            self.shown = 0
+            self.rows_box = Gtk.ListBox(css_classes=["boxed-list"],
+                                        selection_mode=Gtk.SelectionMode.NONE)
+            self.empty = label("Measuring…", ("dim-label",), xalign=0.5,
+                               margin_top=22, margin_bottom=22)
+            self.rows_box.set_placeholder(self.empty)
+            apps.append(self.rows_box)
+            self.more = Gtk.Button(css_classes=["pill"], halign=CENTER, visible=False)
+            self.more.connect("clicked", self._on_more)
+            apps.append(self.more)
+            return apps
+
+        def _gicon_for(self, name):
+            """(icon, is it a single-colour one) for an icon name or file."""
+            if name not in self._icons:
+                icon = None
+                if name.startswith("/"):
+                    if os.access(name, os.R_OK):
+                        icon = Gio.FileIcon.new(Gio.File.new_for_path(name))
+                elif self.icon_theme.has_icon(name):
+                    icon = Gio.ThemedIcon.new(name)
+                if icon is None:
+                    name_used = "application-x-executable-symbolic"
+                    icon = Gio.ThemedIcon.new(name_used)
+                else:
+                    name_used = name
+                self._icons[name] = (icon, name_used.endswith("-symbolic"))
+            return self._icons[name]
+
         # ---- events
-        def _on_seg(self, button, key):
-            if self._syncing or not button.get_active():
-                return
-            self.user_sort = None if key == "auto" else key
+        def _choose(self, sort):
+            self.user_sort = sort
             if self._last:
                 self._fill_list(*self._last)
+
+        def _on_seg(self, button, key):
+            if not self._syncing and button.get_active():
+                self._choose(None if key == "auto" else key)
+
+        def _on_card(self, _button, key):
+            self._choose(key)
 
         def _on_more(self, _b):
             self.show_all_rows = not self.show_all_rows
-            if self._last:
-                self._fill_list(*self._last)
+            self._choose(self.user_sort)
+
+        def _help_closed(self, _dialog):
+            self._help = None
+
+        def _show_help(self, *_):
+            if self._help:
+                return
+            page = Adw.PreferencesPage()
+            intro = Adw.PreferencesGroup(
+                title="Why computers feel slow",
+                description="Programs have to wait for the processor, for memory or "
+                "for the disk. The dial and the three cards show how much waiting "
+                "is going on right now.")
+            for lv, title, sub in (
+                    ("ok", "Fine", f"Waiting less than {BUSY_AT:.0f}% of the time"),
+                    ("busy", "Busy", "You may notice small delays"),
+                    ("slow", "Slow", f"Waiting {SLOW_AT:.0f}% or more: clearly noticeable")):
+                row = Adw.ActionRow(title=title, subtitle=sub)
+                row.add_prefix(Gtk.Box(css_classes=["ws-dot", lv], valign=CENTER))
+                intro.add(row)
+            page.add(intro)
+            using = Adw.PreferencesGroup(title="Finding the cause")
+            for title, sub in (
+                    ("Look for “Likely cause”",
+                     "That app is probably what is slowing things down."),
+                    ("Click a card",
+                     "The list then shows which apps use that part the most. "
+                     "Auto goes back to whatever is busiest."),
+                    ("The small charts", "Waiting over the last 5 minutes, since this "
+                     "window opened. Above the dashed line it feels slow."),
+                    ("Earlier slowdowns", "The last few since this window opened.")):
+                using.add(Adw.ActionRow(title=title, subtitle=sub))
+            page.add(using)
+            page.add(Adw.PreferencesGroup(
+                title="Good to know",
+                description="Disk use by the system or other accounts is hidden from "
+                "this account, so it is shown together as one row. Memory marked * "
+                "is an estimate. Figures can lag up to 20 seconds behind."))
+            view = Adw.ToolbarView(content=page)
+            view.add_top_bar(Adw.HeaderBar())
+            self._help = Adw.Dialog(title="How to Read This", child=view,
+                                    content_width=480, content_height=640)
+            self._help.connect("closed", self._help_closed)
+            self._help.present(self)
+
+        def _show_about(self, *_):
+            Adw.AboutDialog(
+                application_name=APP_NAME, application_icon="why-slow",
+                version=VERSION, website=WEBSITE, license_type=Gtk.License.MIT_X11,
+                comments="Shows, in plain words, what is making your computer "
+                "feel slow.").present(self)
 
         # ---- sampling
         def refresh(self):
+            late = time.monotonic() - self._last_time > STALE_SECONDS
+            self.window_title.set_subtitle("Waiting for new readings…" if late else "")
             if not self._busy:
                 self._busy = True
                 threading.Thread(target=self._collect, daemon=True).start()
@@ -1531,46 +1594,48 @@ def run_gui():
 
         def _apply(self, snap, err):
             self._busy = False
+            self._last_time = time.monotonic()
             if snap is None:
                 self.title.set_text("Couldn't read the system")
                 self.subtitle.set_text(err)
+                self.tip.set_visible(False)
                 return False
             d = diagnose(snap["pressure"], snap["apps"], is_swapping(snap))
             self.recent.append((d["worst"], d["who"]))
             if d["worst"]:
                 d["who"] = steady_culprit(self.recent, d["worst"], d["who"])
-            self._show_hero(d)
+            self._show_hero(d, snap["pressure"])
             self.episodes.note(time.time(), d["worst"], d["who"], d["value"])
             self._show_earlier()
             for res in RESOURCES:
                 self._show_card(res, snap)
-            self.header.set_subtitle(
-                "Live  ·  updated " + time.strftime("%H:%M:%S"))
             self._last = (snap, d)
             self._fill_list(snap, d)
             return False
 
-        def _show_hero(self, d):
-            lv, eyebrow, title, sub, tip = hero_text(d)
-            lv = lv if lv in ("ok", "busy", "slow") else "ok"
-            set_level_class(self.hero, lv)
-            set_level_class(self.badge, lv)
-            set_level_class(self.eyebrow, lv)
-            self.badge_icon.set_from_icon_name(HERO_ICON[lv], Gtk.IconSize.DND)
-            self.badge_icon.set_pixel_size(30)
-            self.eyebrow.set_text(eyebrow)
+        def _show_hero(self, d, pressure):
+            lv, _eyebrow, title, sub, tip = hero_text(d)
+            set_level_class(self.hero, "unknown" if d["state"] == "unknown" else lv)
+            # A second resource in the red makes it "slow": the needle agrees.
+            waits = [p["avg10"] for p in pressure.values() if p]
+            value = max(waits, default=0.0)
+            self.gauge.set_visible(d["state"] != "unknown")
+            self.gauge.point_to(value)
             self.title.set_text(title)
             self.subtitle.set_text(sub)
             self.tip.set_text(tip)
+            self.tip.set_visible(bool(tip))
 
         def _show_card(self, res, snap):
             p = snap["pressure"].get(res)
             v = p["avg10"] if p else None
-            lv = level(v)
-            wait = f"Waiting {v:.0f}% of the time" if p else "Waiting not reported"
-            wait_tip = (f"Programs had to wait for the {RES_LABEL[res].lower()} "
-                        f"{v:.0f}% of the last 10 seconds, and "
-                        f"{p['avg300']:.0f}% of the last 5 minutes." if p else None)
+            name = RES_LABEL[res].lower()
+            if p:
+                tip = (f"Programs had to wait for the {name} {v:.0f}% of the last "
+                       f"10 seconds, and {p['avg300']:.0f}% of the last 5 minutes.")
+            else:
+                tip = "This computer doesn't report waiting times."
+            tip += f"\nClick to see which apps use the {name} most."
             if res == "cpu":
                 used = snap["cpu_used"]
                 big = f"{used:.0f}%" if used is not None else "–"
@@ -1582,51 +1647,44 @@ def run_gui():
                 extra = f"{human(m['available'])} free"
                 if m["swap_total"]:
                     extra += f" · swap {human(m['swap_used'])}"
+            elif snap["disk_read"] is None:
+                big, unit, extra = "–", "", ""
             else:
-                if snap["disk_read"] is None:
-                    big, unit, extra = "–", "", ""
-                else:
-                    total = snap["disk_read"] + snap["disk_write"]
-                    num, _, u = human_rate(total).partition(" ")
-                    big, unit = num, u
-                    extra = (f"Reading {human_rate(snap['disk_read'])} · "
-                             f"writing {human_rate(snap['disk_write'])}")
-            self.cards[res].update(lv, big, unit, wait, extra, v)
-            self.cards[res].wait.set_tooltip_text(wait_tip)
+                rd, wr = snap["disk_read"], snap["disk_write"]
+                big, _, unit = human_rate(rd + wr).partition(" ")
+                extra = f"Read {human_rate(rd)} · write {human_rate(wr)}"
+            if extra:
+                tip = extra + "\n" + tip
+            self.cards[res].update(level(v), big, unit, extra, tip, v)
 
         def _show_earlier(self):
             past = self.episodes.past()
             sig = [(e["res"], e["who"], e["start"], int(e["end"] // 60),
                     level(e["peak"])) for e in past]
-            if sig == getattr(self, "_earlier_sig", None):
+            if sig == self._earlier_sig:
                 return
             self._earlier_sig = sig
-            for child in self.earlier_rows.get_children():
-                self.earlier_rows.remove(child)
-            if not past:
-                self.earlier_card.hide()
-                return
+            for row in self._earlier_items:
+                self.earlier.remove(row)
+            self._earlier_items = []
+            self.earlier_list.set_visible(bool(past))
             for e in reversed(past):
                 a = time.strftime("%H:%M", time.localtime(e["start"]))
                 b = time.strftime("%H:%M", time.localtime(e["end"]))
-                row = Gtk.Box(spacing=10)
-                dot = Gtk.Box()
-                dot.get_style_context().add_class("ws-dot")
-                set_level_class(dot, level(e["peak"]) if e["peak"] >= BUSY_AT else "busy")
-                dot.set_valign(Gtk.Align.CENTER)
-                row.pack_start(dot, False, False, 0)
-                when = label(a if a == b else f"{a}–{b}", ("ws-value",))
-                when.set_width_chars(11)
-                row.pack_start(when, False, False, 0)
-                text = RES_PAST_PHRASE[e["res"]].capitalize()
-                if e["who"]:
-                    text += f": {e['who']}"
-                row.pack_start(label(text, ellipsize=True), True, True, 0)
-                self.earlier_rows.pack_start(row, False, False, 0)
-            self.earlier_rows.show_all()
-            self.earlier_card.set_no_show_all(False)
-            self.earlier_card.show_all()
-            self.earlier_card.set_no_show_all(True)
+                when = a if a == b else f"{a}–{b}"
+                what = RES_PAST_PHRASE[e["res"]]
+                what = what[:1].upper() + what[1:]
+                if not self._earlier_items:
+                    self.earlier.set_subtitle(GLib.markup_escape_text(
+                        f"Last: {when}, {RES_PAST_PHRASE[e['res']]}"))
+                row = Adw.ActionRow(title=what, subtitle=GLib.markup_escape_text(
+                    e["who"] or "No single app stood out"))
+                row.add_prefix(Gtk.Box(
+                    css_classes=["ws-dot", "slow" if e["peak"] >= SLOW_AT else "busy"],
+                    valign=CENTER))
+                row.add_suffix(label(when, ("dim-label", "numeric")))
+                self.earlier.add_row(row)
+                self._earlier_items.append(row)
 
         def _fill_list(self, snap, d):
             auto = SORT_KEY[d["worst"]] if d["worst"] else "cpu"
@@ -1634,16 +1692,17 @@ def run_gui():
             self._syncing = True
             self.seg[self.user_sort or "auto"].set_active(True)
             self._syncing = False
+            for res, card in self.cards.items():
+                (card.add_css_class if SORT_KEY[res] == key
+                 else card.remove_css_class)("chosen")
             what = {"cpu": "processor", "disk": "disk", "mem": "memory"}[key]
             self.apps_title.set_text(f"What's using the {what}")
             if self.user_sort:
-                self.follow.set_text("Sorted by your choice. Click Auto to follow "
-                                     "whatever is busiest.")
+                self.follow.set_text("Choose Auto to follow whatever is busiest")
             elif d["worst"]:
-                self.follow.set_text(
-                    f"Sorted by {what}, because that is what's busy right now.")
+                self.follow.set_text("This is what's busy right now")
             else:
-                self.follow.set_text("Sorted by processor use.")
+                self.follow.set_text("Nothing is too busy, so this shows processor use")
 
             cell = {"cpu": cell_cpu, "disk": cell_disk, "mem": cell_mem}[key]
             # Only apps with a noticeable amount; "·" (can't see) is not one.
@@ -1661,47 +1720,50 @@ def run_gui():
             if culprit_name:
                 found = [a for a in ranked if is_culprit(a)][:1]
                 apps = found + [a for a in apps if not found or a is not found[0]]
-            self.empty.set_visible(not apps)
             self.empty.set_text(
                 f"Nothing is using the {what} noticeably right now."
                 if snap["cpu_used"] is not None else "Measuring…")
             top = max((a[key] or 0 for a in apps), default=0)
-            limit = ROWS_MAX if self.show_all_rows else ROWS_SHORT
-            for i, row in enumerate(self.rows):
-                if i < min(limit, len(apps)):
-                    a = apps[i]
-                    row.update(a, key, top, is_culprit(a))
-                    row.show()
-                else:
-                    row.hide()
-            hidden = len(apps) - ROWS_SHORT
-            if hidden > 0:
-                self.more.set_label("Show fewer" if self.show_all_rows
-                                    else f"Show {min(hidden, ROWS_MAX - ROWS_SHORT)} more")
-                self.more.show()
-            else:
-                self.more.hide()
+            count = min(ROWS_MAX if self.show_all_rows else ROWS_SHORT, len(apps))
+            while len(self.rows) < count:
+                self.rows.append(AppRow(self._gicon_for))
+            for row, a in zip(self.rows, apps[:count]):
+                row.update(a, key, top, is_culprit(a))
+            while self.shown < count:
+                self.rows_box.append(self.rows[self.shown])
+                self.shown += 1
+            while self.shown > count:
+                self.shown -= 1
+                self.rows_box.remove(self.rows[self.shown])
+            hidden = min(len(apps), ROWS_MAX) - ROWS_SHORT
+            self.more.set_visible(hidden > 0)
+            self.more.set_label("Show fewer" if self.show_all_rows
+                                else f"Show {hidden} more")
 
-    win = Window()
-    win.connect("destroy", Gtk.main_quit)
-    win.show_all()
-    shot = os.environ.get("WHY_SLOW_SNAPSHOT")
-    if shot:  # development aid: save how the window looks, then quit
-        win.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.NEVER)
-        def save():
-            import cairo
-            child = win.get_child().get_child().get_child()  # scroll > viewport > page
-            alloc = child.get_allocation()
-            surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, alloc.width, alloc.height)
-            cr = cairo.Context(surf)
-            cr.set_source_rgba(0.106, 0.106, 0.106, 1)
-            cr.paint()
-            child.draw(cr)
-            surf.write_to_png(shot)
-            Gtk.main_quit()
-            return False
-        GLib.timeout_add_seconds(int(os.environ.get("WHY_SLOW_SNAPSHOT_AFTER", "8")), save)
-    Gtk.main()
+    def activate(app):
+        if app.get_active_window():
+            app.get_active_window().present()
+            return
+        display = Gdk.Display.get_default()
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        # Run from the source folder: use the icons next to this file.
+        icons = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "icons")
+        if os.path.isdir(icons):
+            Gtk.IconTheme.get_for_display(display).add_search_path(icons)
+        Window(app).present()
+
+    app = Adw.Application()
+    app.connect("activate", activate)
+    quit_action = Gio.SimpleAction.new("quit", None)
+    quit_action.connect("activate", lambda *_: app.quit())
+    app.add_action(quit_action)
+    app.set_accels_for_action("app.quit", ["<Control>q"])
+    app.set_accels_for_action("window.close", ["<Control>w"])
+    app.set_accels_for_action("win.help", ["F1"])
+    app.run(None)
 
 
 # ------------------------------------------------------------ text mode

@@ -272,6 +272,22 @@ class Hero(unittest.TestCase):
         self.assertTrue(w.hero_text(w.diagnose(psi(), []))[4])
 
 
+class Gauge(unittest.TestCase):
+    def test_zones_match_levels(self):
+        for value, lv in ((0, "ok"), (4.9, "ok"), (5, "busy"), (19.9, "busy"),
+                          (20, "slow"), (50, "slow"), (100, "slow")):
+            zone = min(2, int(w.gauge_position(value) * 3 + 1e-9))
+            self.assertEqual(("ok", "busy", "slow")[zone], lv, value)
+        self.assertEqual((w.gauge_position(0), w.gauge_position(99)), (0.0, 1.0))
+
+
+class Human(unittest.TestCase):
+    def test_short_figures(self):
+        self.assertEqual([w.human(n) for n in (512, 7 * 1024**2, 79.4 * 1024**2,
+                                               19 * 1024**3)],
+                         ["512 B", "7.0 MB", "79 MB", "19.0 GB"])
+
+
 class Episodes(unittest.TestCase):
     def test_brief_dips_dropped_and_repeats_merged(self):
         log = w.EpisodeLog()

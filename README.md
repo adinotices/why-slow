@@ -1,5 +1,7 @@
 # Why Slow?
 
+<img src="data/icons/hicolor/128x128/apps/why-slow.png" alt="A snail whose shell is a speed gauge" width="96">
+
 A small Linux desktop app that tells you, in plain words, why your computer
 feels slow right now — and which app is behind it.
 
@@ -9,8 +11,11 @@ memory and for the disk ([pressure stall information](https://docs.kernel.org/ac
 cause ("The disk is busy · Most likely cause: Déjà Dup backup"), and lists apps
 by processor, disk and memory use.
 
+![Why Slow? naming a backup as the likely cause](data/screenshot.png)
+
 - No root needed; it only reads `/proc` and `/sys`.
-- GTK 3, Python 3, no other dependencies. Follows your light or dark theme.
+- GTK 4, libadwaita 1.5 or newer and Python 3. Follows your light or dark theme.
+  On Debian, Ubuntu or Pop!_OS: `sudo apt install python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1`.
 - `why-slow --text` prints the same diagnosis in a terminal.
 
 ## Install
@@ -19,7 +24,8 @@ by processor, disk and memory use.
 sudo bash install.sh
 ```
 
-This installs to `/usr/local` for every account. Run `python3 -m unittest test_why_slow` for the tests.
+This installs to `/usr/local` for every account. Run `python3 -m unittest test_why_slow` for the tests,
+and `python3 tools/preview.py slow out.png` to see the window with made-up readings.
 
 ## Teaching it your own causes
 
