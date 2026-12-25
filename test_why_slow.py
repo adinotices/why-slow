@@ -192,7 +192,7 @@ class SamplerBaselines(unittest.TestCase):
         it = iter(readings)
         orig = (w.time.monotonic, w.read_uptime, w.scan_processes, w.read_cpu_times,
                 w.read_disk_bytes, w.read_swap_pages, w.read_pressure,
-                w.memory_summary, w.physical_disks)
+                w.memory_summary, w.physical_disks, w.read_net_bytes)
         state = {}
 
         def nxt():
@@ -208,6 +208,7 @@ class SamplerBaselines(unittest.TestCase):
         w.memory_summary = lambda: dict(total=1, used=0, available=1,
                                          swap_total=0, swap_used=0)
         w.physical_disks = lambda: []
+        w.read_net_bytes = lambda: {}
         try:
             sm = w.Sampler()
             snap = None
@@ -217,7 +218,7 @@ class SamplerBaselines(unittest.TestCase):
         finally:
             (w.time.monotonic, w.read_uptime, w.scan_processes, w.read_cpu_times,
              w.read_disk_bytes, w.read_swap_pages, w.read_pressure,
-             w.memory_summary, w.physical_disks) = orig
+             w.memory_summary, w.physical_disks, w.read_net_bytes) = orig
 
     @staticmethod
     def proc(name, io):
@@ -279,6 +280,55 @@ class Gauge(unittest.TestCase):
             zone = min(2, int(w.gauge_position(value) * 3 + 1e-9))
             self.assertEqual(("ok", "busy", "slow")[zone], lv, value)
         self.assertEqual((w.gauge_position(0), w.gauge_position(99)), (0.0, 1.0))
+
+
+class Internet(unittest.TestCase):
+    def setUp(self):
+        self.orig = (w.SPEED_WARMUP, w.SPEED_SECONDS)
+        w.SPEED_WARMUP, w.SPEED_SECONDS = 0.05, 0.3
+
+    def tearDown(self):
+        w.SPEED_WARMUP, w.SPEED_SECONDS = self.orig
+
+    def test_rates_skip_new_and_reset_interfaces(self):
+        prev = {"wifi": (1000, 100), "usb": (5000, 5000)}
+        cur = {"wifi": (4000, 400), "usb": (0, 0), "new": (9999, 9999)}
+        self.assertEqual(w.net_rates(cur, prev, 3), (1000, 100))
+        self.assertEqual(w.net_rates({}, prev, 3), (None, None))
+
+    def test_megabits(self):
+        self.assertEqual([w.megabits(n) for n in (0, 125_000, 1_250_000, 12_500_000)],
+                         ["0.0", "1.0", "10", "100"])
+
+    def test_speed_adds_up_the_streams(self):
+        def request(_kind, stop, add):
+            stop.wait(0.01)
+            add(1000)
+        speed = w.measure_speed("down", request)
+        self.assertGreater(speed, 50_000)
+        self.assertLessEqual(speed, 1000 / 0.01 * w.SPEED_STREAMS * 1.2)
+
+    def test_refusal_and_silence_are_errors(self):
+        def refuse(*_):
+            raise w.SpeedTestError("429")
+
+        def offline(*_):
+            raise OSError("unreachable")
+        with self.assertRaises(w.SpeedTestError):
+            w.measure_speed("down", refuse)
+        with self.assertRaisesRegex(OSError, "Are you online"):
+            w.measure_speed("up", offline)
+
+    def test_one_refused_stream_keeps_the_result(self):
+        first = []
+
+        def request(_kind, stop, add):
+            if not first:
+                first.append(1)
+                raise w.SpeedTestError("429")
+            stop.wait(0.01)
+            add(1000)
+        self.assertGreater(w.measure_speed("down", request), 0)
 
 
 class Human(unittest.TestCase):

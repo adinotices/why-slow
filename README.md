@@ -13,7 +13,10 @@ by processor, disk and memory use.
 
 ![Why Slow? naming a backup as the likely cause](data/screenshot.png)
 
-- No root needed; it only reads `/proc` and `/sys`.
+- An Internet card shows how much is being downloaded and uploaded right now.
+  Its Test Speed button measures how fast your connection can go.
+- No root needed; it only reads `/proc` and `/sys`. It goes online only when you
+  press Test Speed, which exchanges test data with speed.cloudflare.com.
 - GTK 4, libadwaita 1.5 or newer and Python 3. Follows your light or dark theme.
   On Debian, Ubuntu or Pop!_OS: `sudo apt install python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1`.
 - `why-slow --text` prints the same diagnosis in a terminal.

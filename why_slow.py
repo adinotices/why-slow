@@ -6,22 +6,26 @@ and for the disk ("pressure", /proc/pressure/*). This app shows those three
 as bars, names the most likely cause in plain words, and lists apps by how
 much processor, disk and memory they use.
 
-Reads only /proc and /sys. No root needed. Limits that come from that:
+Reads only /proc and /sys, and needs no root. The one thing that goes online
+is the internet speed test, and only when its button is pressed.
+Limits that come from that:
   * Disk use per app is only visible for your own account's processes.
     Disk use by the system or other accounts shows up in the Disk bar and
     as one "System or other accounts" row, without a program name.
   * Memory for other accounts' processes is a less exact figure (marked *).
 """
 import configparser
+import http.client
 import os
 import re
+import socket
 import sys
 import threading
 import time
 from collections import defaultdict, deque
 
 APP_NAME = "Why Slow?"
-VERSION = "2.0"
+VERSION = "2.1"
 WEBSITE = "https://github.com/adinotices/why-slow"
 
 REFRESH_SECONDS = 3
@@ -53,6 +57,15 @@ UNSEEN_CPU = "Short-lived programs and system work"
 # made, but reach the disk up to ~30 s later, so short windows mis-assign.
 DISK_WINDOW = 20
 KERNEL = "Linux kernel"
+
+# Internet speed test (only runs when asked): several downloads, then uploads,
+# at once. The first second is not counted, connections are still speeding up.
+SPEED_HOST = "speed.cloudflare.com"
+SPEED_STREAMS = 4
+SPEED_WARMUP = 1.0
+SPEED_SECONDS = 5.0
+SPEED_REQUEST = {"down": 50_000_000, "up": 25_000_000}   # bytes each
+SPEED_MAX_BYTES = 250_000_000   # stop early on very fast lines
 
 DESKTOP_DIRS = [
     os.path.expanduser("~/.local/share/applications"),
@@ -251,6 +264,42 @@ def read_disk_bytes(disks):
                 rd += int(p[5]) * 512
                 wr += int(p[9]) * 512
     return rd, wr
+
+
+def read_net_bytes():
+    """{interface: (received, sent)} for real network hardware.
+
+    VPN and other virtual interfaces are left out: their traffic also goes
+    through the hardware and would be counted twice.
+    """
+    out = {}
+    try:
+        names = os.listdir("/sys/class/net")
+    except OSError:
+        return out
+    for name in names:
+        base = f"/sys/class/net/{name}"
+        if not os.path.exists(f"{base}/device"):
+            continue
+        try:
+            with open(f"{base}/statistics/rx_bytes") as f:
+                rx = int(f.read())
+            with open(f"{base}/statistics/tx_bytes") as f:
+                tx = int(f.read())
+        except (OSError, ValueError):
+            continue   # just unplugged
+        out[name] = (rx, tx)
+    return out
+
+
+def net_rates(cur, prev, dt):
+    """(down, up) in bytes/s; only interfaces present in both readings.
+
+    (None, None) when there are none."""
+    both = [(cur[n], prev[n]) for n in cur if n in prev]
+    if not both:
+        return None, None
+    return tuple(sum(max(0, c[i] - p[i]) for c, p in both) / dt for i in (0, 1))
 
 
 def read_uptime():
@@ -609,6 +658,7 @@ class Sampler:
             cpu=read_cpu_times(),
             disk=read_disk_bytes(physical_disks()),  # notices new USB disks
             swap=read_swap_pages(),
+            net=read_net_bytes(),
         )
         prev, self.prev = self.prev, cur
         while self.window and now - self.window[0]["t"] > DISK_WINDOW:
@@ -621,6 +671,7 @@ class Sampler:
             rates=prev is not None,
             cpu_used=None, disk_read=None, disk_write=None,
             swap_in=None, swap_out=None,
+            net_down=None, net_up=None,
         )
         dt = now - prev["t"] if prev else 0
         if prev and dt > 0:
@@ -630,6 +681,7 @@ class Sampler:
             ddt = now - old["t"]
             snap["disk_read"] = max(0, cur["disk"][0] - old["disk"][0]) / ddt
             snap["disk_write"] = max(0, cur["disk"][1] - old["disk"][1]) / ddt
+            snap["net_down"], snap["net_up"] = net_rates(cur["net"], prev["net"], dt)
             snap["swap_in"] = max(0, cur["swap"][0] - prev["swap"][0]) * PAGE / dt
             snap["swap_out"] = max(0, cur["swap"][1] - prev["swap"][1]) * PAGE / dt
         # Each process's disk baseline: the oldest reading in the window that
@@ -979,7 +1031,99 @@ class EpisodeLog:
         return list(self.done)
 
 
+# ------------------------------------------------------------ speed test
+
+class SpeedTestError(Exception):
+    """The test server answered, but refused."""
+
+
+def _speed_request(kind, stop, add):
+    """One download or upload; add(n) is called as the bytes move."""
+    conn = http.client.HTTPSConnection(SPEED_HOST, timeout=5)
+    try:
+        conn.connect()
+        if kind == "down":
+            conn.request("GET", f"/__down?bytes={SPEED_REQUEST[kind]}",
+                         headers={"User-Agent": "why-slow"})
+        else:
+            # A small send buffer: bytes waiting in it are not sent yet.
+            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
+            conn.putrequest("POST", "/__up")
+            conn.putheader("User-Agent", "why-slow")
+            conn.putheader("Content-Type", "application/octet-stream")
+            conn.putheader("Content-Length", str(SPEED_REQUEST[kind]))
+            conn.endheaders()
+            chunk, left = bytes(16_384), SPEED_REQUEST[kind]
+            while left > 0:
+                if stop.is_set():
+                    return
+                conn.send(chunk[:left])
+                add(min(left, len(chunk)))
+                left -= len(chunk)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            raise SpeedTestError(f"the test server answered {resp.status}")
+        while not stop.is_set():
+            data = resp.read1(65536)   # whatever has arrived
+            if not data:
+                return
+            if kind == "down":
+                add(len(data))
+    finally:
+        conn.close()
+
+
+def measure_speed(kind, request=_speed_request):
+    """Bytes per second this connection manages, "down" or "up".
+
+    Raises OSError or SpeedTestError when that can't be measured.
+    """
+    stop = threading.Event()
+    counts = [0] * SPEED_STREAMS
+    refused, problems = [], []
+
+    def work(i):
+        def add(n):
+            counts[i] += n
+        while not stop.is_set():
+            try:
+                request(kind, stop, add)
+            except SpeedTestError as e:
+                refused.append(e)
+                return
+            except (OSError, http.client.HTTPException) as e:
+                problems.append(e)
+                stop.wait(0.3)
+
+    for i in range(SPEED_STREAMS):
+        threading.Thread(target=work, args=(i,), daemon=True).start()
+    try:
+        stop.wait(SPEED_WARMUP)
+        t0, b0 = time.monotonic(), sum(counts)
+        while True:
+            stop.wait(0.1)
+            took, total = time.monotonic() - t0, sum(counts)
+            if len(refused) == SPEED_STREAMS:
+                break
+            if took >= SPEED_SECONDS or (total >= SPEED_MAX_BYTES and took >= 1):
+                break
+    finally:
+        stop.set()
+    if total <= b0:
+        if refused:
+            raise refused[0]
+        raise OSError("couldn't reach the test server. Are you online?"
+                      ) from (problems[0] if problems else None)
+    return (total - b0) / took
+
+
 # ------------------------------------------------------------ formatting
+
+def megabits(n):
+    """Bytes/s as the megabits per second internet plans are sold in."""
+    mb = n * 8 / 1e6
+    return f"{mb:.0f}" if mb >= 9.95 else f"{mb:.1f}"
+
 
 def human(n):
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -1111,6 +1255,7 @@ def run_gui():
     .ws-res { padding: 16px; border-radius: 16px; font-weight: normal; }
     .ws-res.chosen { box-shadow: inset 0 0 0 2px @accent_bg_color; }
     .ws-big { font-size: 1.9em; font-weight: 800; }
+    .ws-net { padding: 16px; border-radius: 16px; }
     .ws-spark.ok { color: @success_color; }
     .ws-spark.busy { color: @warning_color; }
     .ws-spark.slow { color: @error_color; }
@@ -1300,6 +1445,76 @@ def run_gui():
             if v is not None:
                 self.spark.push(v)
 
+    class InternetCard(Gtk.Box):
+        """Traffic right now, and a speed test on request."""
+
+        def __init__(self):
+            super().__init__(css_classes=["card", "ws-net"], spacing=18)
+            words = Gtk.Box(orientation=VERTICAL, spacing=6, hexpand=True)
+            top = Gtk.Box(spacing=8)
+            top.append(Gtk.Image(icon_name="network-wireless-symbolic"))
+            top.append(label("Internet", ("heading",)))
+            words.append(top)
+            figures = Gtk.Box(spacing=24)
+            self.down = self._figure(figures, "Mb/s down")
+            self.up = self._figure(figures, "Mb/s up")
+            words.append(figures)
+            words.append(label("In use right now", ("caption",)))
+            self.result = label("Test Speed shows how fast your connection can go",
+                                ("dim-label", "caption"), wrap=True)
+            words.append(self.result)
+            self.append(words)
+            self.button = Gtk.Button(label="Test Speed", css_classes=["pill"],
+                                     valign=CENTER, halign=Gtk.Align.START)
+            self.button.set_tooltip_text(
+                f"Takes about 12 seconds. Exchanges test data with {SPEED_HOST}: "
+                "up to a few hundred MB on a fast connection. "
+                "With a VPN on, this is the speed through the VPN.")
+            self.button.connect("clicked", self._start)
+            self.append(self.button)
+            self.set_tooltip_text(
+                "All traffic of this computer, including your local network.")
+
+        @staticmethod
+        def _figure(parent, unit):
+            box = Gtk.Box(spacing=6)
+            big = label("–", ("ws-big", "numeric"), valign=Gtk.Align.BASELINE_FILL)
+            box.append(big)
+            box.append(label(unit, ("dim-label",), ellipsize=True,
+                             valign=Gtk.Align.BASELINE_FILL))
+            parent.append(box)
+            return big
+
+        def update(self, down, up):
+            self.down.set_text("–" if down is None else megabits(down))
+            self.up.set_text("–" if up is None else megabits(up))
+
+        def _start(self, _button):
+            self.button.set_sensitive(False)
+            self.result.set_text("Testing download…")
+            threading.Thread(target=self._test, daemon=True).start()
+
+        def _test(self):
+            down = None
+            try:
+                down = measure_speed("down")
+                GLib.idle_add(self.result.set_text,
+                              f"{megabits(down)} Mb/s down. Testing upload…")
+                up = measure_speed("up")
+                text = (f"Your connection can do {megabits(down)} Mb/s down and "
+                        f"{megabits(up)} Mb/s up (tested {time.strftime('%H:%M')})")
+            except Exception as e:   # always give the button back
+                text = (f"The speed test didn't work: {e}" if down is None else
+                        f"Your connection can do {megabits(down)} Mb/s down "
+                        f"(tested {time.strftime('%H:%M')}). "
+                        f"Upload couldn't be measured: {e}")
+            GLib.idle_add(self._done, text)
+
+        def _done(self, text):
+            self.result.set_text(text)
+            self.button.set_sensitive(True)
+            return False
+
     class AppRow(Gtk.ListBoxRow):
         def __init__(self, gicon_for):
             super().__init__(activatable=False)
@@ -1415,6 +1630,8 @@ def run_gui():
                 c.connect("clicked", self._on_card, SORT_KEY[res])
                 cards.append(c)
             page.append(cards)
+            self.internet = InternetCard()
+            page.append(self.internet)
             self.earlier = Adw.ExpanderRow(title="Earlier slowdowns")
             self.earlier.add_prefix(Gtk.Image(icon_name="document-open-recent-symbolic"))
             self.earlier_list = Gtk.ListBox(css_classes=["boxed-list"], visible=False,
@@ -1432,7 +1649,7 @@ def run_gui():
 
             narrow = Adw.Breakpoint.new(
                 Adw.BreakpointCondition.parse("max-width: 640sp"))
-            for box in (cards, self.apps_head):
+            for box in (cards, self.internet, self.apps_head):
                 narrow.add_setter(box, "orientation",
                                   GObject.Value(Gtk.Orientation, VERTICAL))
             self.add_breakpoint(narrow)
@@ -1535,7 +1752,7 @@ def run_gui():
             intro = Adw.PreferencesGroup(
                 title="Why computers feel slow",
                 description="Programs have to wait for the processor, for memory or "
-                "for the disk. The dial and the three cards show how much waiting "
+                "for the disk. The dial and the first three cards show how much waiting "
                 "is going on right now.")
             for lv, title, sub in (
                     ("ok", "Fine", f"Waiting less than {BUSY_AT:.0f}% of the time"),
@@ -1554,6 +1771,8 @@ def run_gui():
                      "Auto goes back to whatever is busiest."),
                     ("The small charts", "Waiting over the last 5 minutes, since this "
                      "window opened. Above the dashed line it feels slow."),
+                    ("Internet", "What is being downloaded and uploaded right now. "
+                     "Test Speed measures how fast your connection can go."),
                     ("Earlier slowdowns", "The last few since this window opened.")):
                 using.add(Adw.ActionRow(title=title, subtitle=sub))
             page.add(using)
@@ -1609,6 +1828,7 @@ def run_gui():
             self._show_earlier()
             for res in RESOURCES:
                 self._show_card(res, snap)
+            self.internet.update(snap["net_down"], snap["net_up"])
             self._last = (snap, d)
             self._fill_list(snap, d)
             return False
@@ -1780,6 +2000,9 @@ def run_text(limit=12):
         p = snap["pressure"].get(res)
         lv = level(p["avg10"] if p else None)
         print(f"{RES_LABEL[res]:<10} {lv:<7} {resource_detail(res, snap)}")
+    if snap["net_down"] is not None:
+        print(f"{'Internet':<10} {'':<7} {megabits(snap['net_down'])} Mb/s down, "
+              f"{megabits(snap['net_up'])} Mb/s up right now")
     key = SORT_KEY[worst] if worst else "cpu"
     print()
     print(f"{'':4}{'App':<44}{'Processor':>10}{'Disk':>13}{'Memory':>12}")

@@ -48,7 +48,8 @@ def snap(cpu, mem, io):
                          swap_total=8 * GB, swap_used=0.4 * GB),
                 rates=True, cpu_used=24.0, disk_read=12.0 * MB if io > 5 else 0.1 * MB,
                 disk_write=79.0 * MB if io > 5 else 0.6 * MB,
-                swap_in=0.0, swap_out=0.0, apps=apps)
+                swap_in=0.0, swap_out=0.0, net_down=1.6 * MB,
+                net_up=0.05 * MB, apps=apps)
 
 
 LAST = {"ok": (1.4, 0.0, 0.8), "busy": (3.0, 0.0, 12.0), "slow": (7.0, 1.0, 38.0)}[opt.state]
